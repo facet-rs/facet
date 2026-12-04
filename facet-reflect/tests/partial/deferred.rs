@@ -2837,3 +2837,132 @@ fn deferred_vec_realloc_with_option_defaults() -> Result<(), IPanic> {
 
     Ok(())
 }
+
+// =============================================================================
+// Conversion failures, in both modes
+// =============================================================================
+
+fn try_from_failure(deferred: bool) -> Result<facet_reflect::ReflectError, IPanic> {
+    #[derive(Facet, Debug)]
+    struct Wrapper {
+        n: core::num::NonZeroU32,
+    }
+
+    let mut partial = Partial::alloc::<Wrapper>()?;
+    if deferred {
+        partial = partial.begin_deferred()?;
+    }
+    let result = partial
+        .begin_field("n")
+        .and_then(|p| p.begin_inner())
+        .and_then(|p| p.set(0u32))
+        .and_then(|p| p.end())
+        .and_then(|p| p.end())
+        .and_then(|p| if deferred { p.finish_deferred() } else { Ok(p) });
+    match result {
+        Ok(_) => panic!("zero is not a NonZeroU32"),
+        Err(err) => Ok(err),
+    }
+}
+
+#[test]
+fn try_from_failure_is_reported_immediately() -> Result<(), IPanic> {
+    let err = try_from_failure(false)?;
+    assert!(
+        matches!(
+            err.kind,
+            facet_reflect::ReflectErrorKind::TryFromError { .. }
+        ),
+        "expected the conversion error, got: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn try_from_failure_is_reported_when_deferred() -> Result<(), IPanic> {
+    let err = try_from_failure(true)?;
+    assert!(
+        matches!(
+            err.kind,
+            facet_reflect::ReflectErrorKind::TryFromError { .. }
+        ),
+        "expected the conversion error, got: {err}"
+    );
+    Ok(())
+}
+
+#[derive(Debug)]
+struct Positive(u64);
+
+#[derive(Facet, Clone, Copy)]
+struct PositiveProxy(u64);
+
+impl TryFrom<PositiveProxy> for Positive {
+    type Error = &'static str;
+    fn try_from(val: PositiveProxy) -> Result<Self, Self::Error> {
+        if val.0 == 0 {
+            Err("zero is not positive")
+        } else {
+            Ok(Positive(val.0))
+        }
+    }
+}
+
+impl TryFrom<&Positive> for PositiveProxy {
+    type Error = &'static str;
+    fn try_from(val: &Positive) -> Result<Self, Self::Error> {
+        Ok(PositiveProxy(val.0))
+    }
+}
+
+fn proxy_failure(deferred: bool) -> Result<facet_reflect::ReflectError, IPanic> {
+    #[derive(Facet, Debug)]
+    struct Container {
+        #[facet(opaque, proxy = PositiveProxy)]
+        value: Positive,
+    }
+
+    let mut partial = Partial::alloc::<Container>()?;
+    if deferred {
+        partial = partial.begin_deferred()?;
+    }
+    let result = partial
+        .begin_field("value")
+        .and_then(|p| p.begin_custom_deserialization())
+        .and_then(|p| p.set(PositiveProxy(0)))
+        .and_then(|p| p.end())
+        .and_then(|p| p.end())
+        .and_then(|p| if deferred { p.finish_deferred() } else { Ok(p) });
+    match result {
+        Ok(_) => panic!("zero is not positive"),
+        Err(err) => Ok(err),
+    }
+}
+
+#[test]
+fn proxy_failure_is_reported_immediately() -> Result<(), IPanic> {
+    let err = proxy_failure(false)?;
+    assert!(
+        matches!(
+            err.kind,
+            facet_reflect::ReflectErrorKind::CustomDeserializationError { ref message, .. }
+                if message == "zero is not positive"
+        ),
+        "expected the conversion error, got: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn proxy_failure_is_reported_when_deferred() -> Result<(), IPanic> {
+    let err = proxy_failure(true)?;
+    assert!(
+        matches!(
+            err.kind,
+            facet_reflect::ReflectErrorKind::CustomDeserializationError { ref message, .. }
+                if message == "zero is not positive"
+        ),
+        "expected the conversion error, got: {err}"
+    );
+    Ok(())
+}

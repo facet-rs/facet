@@ -554,11 +554,11 @@ impl<'facet, const BORROW: bool> Partial<'facet, BORROW> {
                     }
                 }
 
-                // Special handling for Inner values: when path ends with Inner,
-                // the parent is a transparent wrapper (NonZero, ByteString, etc.) and we need
-                // to convert the inner value to the parent type using try_from.
-                if matches!(last_step, PathStep::Inner) {
-                    // Find the parent frame (Inner wrapper)
+                // Conversions: when the path ends with Inner, the parent is a wrapper
+                // built from the inner value with try_from (NonZero, ByteString, etc.).
+                // When it ends with Proxy, the parent is the proxy target and is built
+                // with the proxy's convert_in.
+                if matches!(last_step, PathStep::Inner | PathStep::Proxy) {
                     let parent_frame =
                         if let Some(parent_frame) = stored_frames.get_mut(&parent_path) {
                             Some(parent_frame)
@@ -566,28 +566,33 @@ impl<'facet, const BORROW: bool> Partial<'facet, BORROW> {
                             self.frames_mut().get_mut(parent_path.steps.len())
                         };
 
-                    if let Some(inner_wrapper_frame) = parent_frame {
-                        // The frame contains the inner value - convert to parent type using try_from
-                        Self::complete_inner_frame(inner_wrapper_frame, frame);
-                        // Frame data has been transferred - don't drop it
-                        continue;
-                    }
-                }
-
-                // Special handling for Proxy values: when path ends with Proxy,
-                // the parent is the target type (e.g., Inner) and we need to convert
-                // the proxy value (e.g., InnerProxy) using the proxy's convert_in.
-                if matches!(last_step, PathStep::Proxy) {
-                    // Find the parent frame (the proxy target)
-                    let parent_frame =
-                        if let Some(parent_frame) = stored_frames.get_mut(&parent_path) {
-                            Some(parent_frame)
+                    if let Some(parent_frame) = parent_frame {
+                        let completed = if matches!(last_step, PathStep::Inner) {
+                            Self::complete_inner_frame(parent_frame, frame)
+                        } else if let Some(proxy_def) = frame.shape_level_proxy {
+                            Self::complete_proxy_frame(parent_frame, frame, proxy_def.convert_in)
                         } else {
-                            self.frames_mut().get_mut(parent_path.steps.len())
+                            crate::trace!(
+                                "finish_deferred: no shape_level_proxy on frame {}",
+                                frame.allocated.shape()
+                            );
+                            let shape = frame.allocated.shape();
+                            frame.deinit();
+                            frame.dealloc();
+                            Err(ReflectErrorKind::OperationFailed {
+                                shape,
+                                operation: "proxy frame has no proxy definition",
+                            })
                         };
-
-                    if let Some(target_frame) = parent_frame {
-                        Self::complete_proxy_frame(target_frame, frame);
+                        if let Err(kind) = completed {
+                            Self::clear_parent_iset_for_path(
+                                &parent_path,
+                                self.frames_mut(),
+                                &mut stored_frames,
+                            );
+                            Self::cleanup_stored_frames_on_error(stored_frames, self.frames_mut());
+                            return Err(self.err(kind));
+                        }
                         continue;
                     }
                 }
@@ -1019,133 +1024,146 @@ impl<'facet, const BORROW: bool> Partial<'facet, BORROW> {
         }
     }
 
-    /// Complete an Inner frame by converting the inner value to the parent type using try_from
-    /// (for deferred finalization)
-    fn complete_inner_frame(inner_wrapper_frame: &mut Frame, inner_frame: Frame) {
-        let wrapper_shape = inner_wrapper_frame.allocated.shape();
-        let inner_ptr = PtrConst::new(inner_frame.data.as_byte_ptr());
+    /// Completes an Inner frame by converting the inner value to the parent type using
+    /// try_from.
+    ///
+    /// Used by both `end()` and `finish_deferred()`. On failure, the inner frame is
+    /// released and the error is returned.
+    fn complete_inner_frame(
+        wrapper_frame: &mut Frame,
+        mut inner_frame: Frame,
+    ) -> Result<(), ReflectErrorKind> {
+        let wrapper_shape = wrapper_frame.allocated.shape();
         let inner_shape = inner_frame.allocated.shape();
+        let inner_ptr = PtrConst::new(inner_frame.data.as_byte_ptr());
 
-        // Handle Direct and Indirect vtables - both return TryFromOutcome
-        let result = match wrapper_shape.vtable {
-            facet_core::VTableErased::Direct(vt) => {
-                if let Some(try_from_fn) = vt.try_from {
-                    unsafe {
-                        try_from_fn(
-                            inner_wrapper_frame.data.as_mut_byte_ptr() as *mut (),
-                            inner_shape,
-                            inner_ptr,
-                        )
-                    }
-                } else {
-                    return;
-                }
+        crate::trace!(
+            "complete_inner_frame: converting {} to {}",
+            inner_shape,
+            wrapper_shape
+        );
+
+        let outcome = match wrapper_shape.vtable {
+            facet_core::VTableErased::Direct(facet_core::VTableDirect {
+                try_from: Some(try_from_fn),
+                ..
+            }) => unsafe {
+                try_from_fn(
+                    wrapper_frame.data.as_mut_byte_ptr() as *mut (),
+                    inner_shape,
+                    inner_ptr,
+                )
+            },
+            facet_core::VTableErased::Indirect(facet_core::VTableIndirect {
+                try_from: Some(try_from_fn),
+                ..
+            }) => {
+                let ox_uninit = facet_core::OxPtrUninit::new(wrapper_frame.data, wrapper_shape);
+                unsafe { try_from_fn(ox_uninit, inner_shape, inner_ptr) }
             }
-            facet_core::VTableErased::Indirect(vt) => {
-                if let Some(try_from_fn) = vt.try_from {
-                    let ox_uninit =
-                        facet_core::OxPtrUninit::new(inner_wrapper_frame.data, wrapper_shape);
-                    unsafe { try_from_fn(ox_uninit, inner_shape, inner_ptr) }
-                } else {
-                    return;
-                }
+            _ => {
+                crate::trace!("complete_inner_frame: no try_from on {}", wrapper_shape);
+                inner_frame.deinit();
+                inner_frame.dealloc();
+                return Err(ReflectErrorKind::OperationFailed {
+                    shape: wrapper_shape,
+                    operation: "try_from not available for this type",
+                });
             }
-            // Unknown vtable kind: no conversion possible.
-            _ => return,
         };
 
-        match result {
+        let inner = match outcome {
             TryFromOutcome::Converted => {
-                crate::trace!(
-                    "complete_inner_frame: converted {} to {}",
-                    inner_shape,
-                    wrapper_shape
-                );
+                crate::trace!("complete_inner_frame: conversion succeeded");
+                // The source was consumed.
+                inner_frame.is_init = false;
+                inner_frame.dealloc();
+                wrapper_frame.tracker = Tracker::Scalar;
+                wrapper_frame.is_init = true;
+                return Ok(());
             }
-            // Treat unsupported, failed, and unknown outcomes as not-converted.
+            TryFromOutcome::Unsupported => {
+                crate::trace!(
+                    "complete_inner_frame: source type not supported, source not consumed"
+                );
+                // The source was not consumed.
+                inner_frame.deinit();
+                inner_frame.dealloc();
+                facet_core::TryFromError::UnsupportedSourceType
+            }
+            TryFromOutcome::Failed(e) => {
+                crate::trace!(
+                    "complete_inner_frame: conversion failed after consuming source: {e:?}"
+                );
+                // The source was consumed.
+                inner_frame.is_init = false;
+                inner_frame.dealloc();
+                facet_core::TryFromError::Generic(e.into_owned())
+            }
+            // Unknown outcome: ownership is unknown, so leak the source rather
+            // than risk a double free.
             _ => {
-                crate::trace!(
-                    "complete_inner_frame: conversion failed from {} to {}",
-                    inner_shape,
-                    wrapper_shape
-                );
-                return;
+                crate::trace!("complete_inner_frame: unknown outcome, leaking source");
+                facet_core::TryFromError::UnsupportedSourceType
             }
-        }
-
-        // Deallocate the inner value's memory (try_from consumed it)
-        if let FrameOwnership::Owned = inner_frame.ownership
-            && let Ok(layout) = inner_frame.allocated.shape().layout.sized_layout()
-            && layout.size() > 0
-        {
-            unsafe {
-                ::alloc::alloc::dealloc(inner_frame.data.as_mut_byte_ptr(), layout);
-            }
-        }
-
-        // Mark the wrapper as initialized
-        inner_wrapper_frame.tracker = Tracker::Scalar;
-        inner_wrapper_frame.is_init = true;
+        };
+        Err(ReflectErrorKind::TryFromError {
+            src_shape: inner_shape,
+            dst_shape: wrapper_shape,
+            inner,
+        })
     }
 
-    /// Complete a proxy conversion during deferred finalization.
+    /// Completes a proxy conversion by running the proxy's convert_in.
     ///
-    /// This handles proxy types (e.g., `#[facet(proxy = InnerProxy)]`) that were
-    /// deferred during flatten deserialization. The proxy frame's children (e.g.,
-    /// `Vec<f64>` fields) have already been materialized (ropes drained), so it's
-    /// now safe to run the conversion.
-    fn complete_proxy_frame(target_frame: &mut Frame, proxy_frame: Frame) {
-        // Get the convert_in function from the proxy stored on the frame
-        let Some(proxy_def) = proxy_frame.shape_level_proxy else {
-            crate::trace!(
-                "complete_proxy_frame: no shape_level_proxy on frame {}",
-                proxy_frame.allocated.shape()
-            );
-            return;
-        };
-        let convert_in = proxy_def.convert_in;
-
-        let _proxy_shape = proxy_frame.allocated.shape();
-        let _target_shape = target_frame.allocated.shape();
+    /// Used by both `end()` and `finish_deferred()`. This handles proxy types (e.g.,
+    /// `#[facet(proxy = InnerProxy)]`). In deferred mode, the proxy frame's children
+    /// (e.g., `Vec<f64>` fields) have already been materialized (ropes drained), so
+    /// it's safe to run the conversion. On failure, the proxy frame is released and
+    /// the error is returned.
+    fn complete_proxy_frame(
+        target_frame: &mut Frame,
+        mut proxy_frame: Frame,
+        convert_in: facet_core::ProxyConvertInFn,
+    ) -> Result<(), ReflectErrorKind> {
+        let proxy_shape = proxy_frame.allocated.shape();
+        let target_shape = target_frame.allocated.shape();
 
         crate::trace!(
             "complete_proxy_frame: converting {} to {}",
-            _proxy_shape,
-            _target_shape
+            proxy_shape,
+            target_shape
         );
 
-        unsafe {
+        let res = unsafe {
             let inner_value_ptr = proxy_frame.data.assume_init().as_const();
-            let res = (convert_in)(inner_value_ptr, target_frame.data);
+            (convert_in)(inner_value_ptr, target_frame.data)
+        };
 
-            match res {
-                Ok(rptr) => {
-                    if rptr.as_uninit() != target_frame.data {
-                        crate::trace!(
-                            "complete_proxy_frame: convert_in returned unexpected pointer"
-                        );
-                        return;
-                    }
-                }
-                Err(_message) => {
-                    crate::trace!("complete_proxy_frame: conversion failed: {}", _message);
-                    return;
-                }
+        // convert_in takes ownership of the source with ptr::read, whether it
+        // succeeds or not, so the source must not be dropped here.
+        proxy_frame.is_init = false;
+        proxy_frame.dealloc();
+
+        let message = match res {
+            Ok(rptr) if rptr.as_uninit() == target_frame.data => {
+                target_frame.is_init = true;
+                return Ok(());
             }
-        }
-
-        // Deallocate the proxy frame's memory (convert_in consumed it via ptr::read)
-        if let FrameOwnership::Owned = proxy_frame.ownership
-            && let Ok(layout) = proxy_frame.allocated.shape().layout.sized_layout()
-            && layout.size() > 0
-        {
-            unsafe {
-                ::alloc::alloc::dealloc(proxy_frame.data.as_mut_byte_ptr(), layout);
+            Ok(_) => {
+                crate::trace!("complete_proxy_frame: convert_in returned unexpected pointer");
+                "deserialize_with did not return the expected pointer".into()
             }
-        }
-
-        // Mark the target as initialized
-        target_frame.is_init = true;
+            Err(message) => {
+                crate::trace!("complete_proxy_frame: conversion failed: {}", message);
+                message
+            }
+        };
+        Err(ReflectErrorKind::CustomDeserializationError {
+            message,
+            src_shape: proxy_shape,
+            dst_shape: target_shape,
+        })
     }
 
     /// Complete a List frame by pushing an element into it (for deferred finalization)
@@ -1700,55 +1718,16 @@ impl<'facet, const BORROW: bool> Partial<'facet, BORROW> {
             });
 
             if let Some(deserialize_with) = deserialize_with {
-                // Get parent shape upfront to avoid borrow conflicts
-                let parent_shape = self.frames().last().unwrap().allocated.shape();
-                let parent_frame = self.frames_mut().last_mut().unwrap();
-
                 trace!(
                     "Detected custom conversion needed from {} to {}",
                     popped_frame.allocated.shape(),
-                    parent_shape
+                    self.frames().last().unwrap().allocated.shape()
                 );
-
-                unsafe {
-                    let res = {
-                        let inner_value_ptr = popped_frame.data.assume_init().as_const();
-                        (deserialize_with)(inner_value_ptr, parent_frame.data)
-                    };
-                    let popped_frame_shape = popped_frame.allocated.shape();
-
-                    // Note: We do NOT call deinit() here because deserialize_with uses
-                    // ptr::read to take ownership of the source value. Calling deinit()
-                    // would cause a double-free. We mark is_init as false to satisfy
-                    // dealloc()'s assertion, then deallocate the memory.
-                    popped_frame.is_init = false;
-                    popped_frame.dealloc();
-                    let parent_data = parent_frame.data;
-                    match res {
-                        Ok(rptr) => {
-                            if rptr.as_uninit() != parent_data {
-                                return Err(self.err(
-                                    ReflectErrorKind::CustomDeserializationError {
-                                        message:
-                                            "deserialize_with did not return the expected pointer"
-                                                .into(),
-                                        src_shape: popped_frame_shape,
-                                        dst_shape: parent_shape,
-                                    },
-                                ));
-                            }
-                        }
-                        Err(message) => {
-                            return Err(self.err(ReflectErrorKind::CustomDeserializationError {
-                                message,
-                                src_shape: popped_frame_shape,
-                                dst_shape: parent_shape,
-                            }));
-                        }
-                    }
-                    // Re-borrow parent_frame after potential early returns
-                    let parent_frame = self.frames_mut().last_mut().unwrap();
-                    parent_frame.mark_as_init();
+                let parent_frame = self.frames_mut().last_mut().unwrap();
+                if let Err(kind) =
+                    Self::complete_proxy_frame(parent_frame, popped_frame, deserialize_with)
+                {
+                    return Err(self.err(kind));
                 }
                 return Ok(self);
             }
@@ -1994,161 +1973,16 @@ impl<'facet, const BORROW: bool> Partial<'facet, BORROW> {
                 parent_shape
             );
 
-            // The conversion requires the source frame to be fully initialized
-            // (we're about to call assume_init() and pass to try_from)
+            // The conversion reads the source, so it must be fully initialized.
             if let Err(e) = popped_frame.require_full_initialization() {
-                // Deallocate the memory since the frame wasn't fully initialized
-                if let FrameOwnership::Owned = popped_frame.ownership
-                    && let Ok(layout) = popped_frame.allocated.shape().layout.sized_layout()
-                    && layout.size() > 0
-                {
-                    trace!(
-                        "Deallocating uninitialized conversion frame memory: size={}, align={}",
-                        layout.size(),
-                        layout.align()
-                    );
-                    unsafe {
-                        ::alloc::alloc::dealloc(popped_frame.data.as_mut_byte_ptr(), layout);
-                    }
-                }
+                popped_frame.deinit();
+                popped_frame.dealloc();
                 return Err(self.err(e));
             }
 
-            // Perform the conversion
-            let inner_ptr = unsafe { popped_frame.data.assume_init().as_const() };
-            let inner_shape = popped_frame.allocated.shape();
-
-            trace!("Converting from {} to {}", inner_shape, parent_shape);
-
-            // Handle Direct and Indirect vtables - both return TryFromOutcome
-            let outcome = match parent_shape.vtable {
-                facet_core::VTableErased::Direct(vt) => {
-                    if let Some(try_from_fn) = vt.try_from {
-                        unsafe {
-                            try_from_fn(
-                                parent_frame.data.as_mut_byte_ptr() as *mut (),
-                                inner_shape,
-                                inner_ptr,
-                            )
-                        }
-                    } else {
-                        return Err(self.err(ReflectErrorKind::OperationFailed {
-                            shape: parent_shape,
-                            operation: "try_from not available for this type",
-                        }));
-                    }
-                }
-                facet_core::VTableErased::Indirect(vt) => {
-                    if let Some(try_from_fn) = vt.try_from {
-                        // parent_frame.data is uninitialized - we're writing the converted
-                        // value into it
-                        let ox_uninit =
-                            facet_core::OxPtrUninit::new(parent_frame.data, parent_shape);
-                        unsafe { try_from_fn(ox_uninit, inner_shape, inner_ptr) }
-                    } else {
-                        return Err(self.err(ReflectErrorKind::OperationFailed {
-                            shape: parent_shape,
-                            operation: "try_from not available for this type",
-                        }));
-                    }
-                }
-                // Unknown vtable kind: try_from not available for this type.
-                _ => {
-                    return Err(self.err(ReflectErrorKind::OperationFailed {
-                        shape: parent_shape,
-                        operation: "try_from not available for this type",
-                    }));
-                }
-            };
-
-            // Handle the TryFromOutcome, which explicitly communicates ownership semantics:
-            // - Converted: source was consumed, conversion succeeded
-            // - Unsupported: source was NOT consumed, caller retains ownership
-            // - Failed: source WAS consumed, but conversion failed
-            match outcome {
-                facet_core::TryFromOutcome::Converted => {
-                    trace!("Conversion succeeded, marking parent as initialized");
-                    parent_frame.is_init = true;
-                    // Reset Inner tracker to Scalar after successful conversion
-                    if matches!(parent_frame.tracker, Tracker::Inner { .. }) {
-                        parent_frame.tracker = Tracker::Scalar;
-                    }
-                }
-                facet_core::TryFromOutcome::Unsupported => {
-                    trace!("Source type not supported for conversion - source NOT consumed");
-
-                    // Source was NOT consumed, so we need to drop it properly
-                    if let FrameOwnership::Owned = popped_frame.ownership
-                        && let Ok(layout) = popped_frame.allocated.shape().layout.sized_layout()
-                        && layout.size() > 0
-                    {
-                        // Drop the value, then deallocate
-                        unsafe {
-                            popped_frame
-                                .allocated
-                                .shape()
-                                .call_drop_in_place(popped_frame.data.assume_init());
-                            ::alloc::alloc::dealloc(popped_frame.data.as_mut_byte_ptr(), layout);
-                        }
-                    }
-
-                    return Err(self.err(ReflectErrorKind::TryFromError {
-                        src_shape: inner_shape,
-                        dst_shape: parent_shape,
-                        inner: facet_core::TryFromError::UnsupportedSourceType,
-                    }));
-                }
-                facet_core::TryFromOutcome::Failed(e) => {
-                    trace!("Conversion failed after consuming source: {e:?}");
-
-                    // Source WAS consumed, so we only deallocate memory (don't drop)
-                    if let FrameOwnership::Owned = popped_frame.ownership
-                        && let Ok(layout) = popped_frame.allocated.shape().layout.sized_layout()
-                        && layout.size() > 0
-                    {
-                        trace!(
-                            "Deallocating conversion frame memory after failure: size={}, align={}",
-                            layout.size(),
-                            layout.align()
-                        );
-                        unsafe {
-                            ::alloc::alloc::dealloc(popped_frame.data.as_mut_byte_ptr(), layout);
-                        }
-                    }
-
-                    return Err(self.err(ReflectErrorKind::TryFromError {
-                        src_shape: inner_shape,
-                        dst_shape: parent_shape,
-                        inner: facet_core::TryFromError::Generic(e.into_owned()),
-                    }));
-                }
-                // Unknown outcome: ownership semantics are unknown, so we conservatively
-                // leave the source frame untouched (leaking rather than risking a
-                // double-free) and report the conversion as failed.
-                _ => {
-                    return Err(self.err(ReflectErrorKind::TryFromError {
-                        src_shape: inner_shape,
-                        dst_shape: parent_shape,
-                        inner: facet_core::TryFromError::UnsupportedSourceType,
-                    }));
-                }
+            if let Err(kind) = Self::complete_inner_frame(parent_frame, popped_frame) {
+                return Err(self.err(kind));
             }
-
-            // Deallocate the inner value's memory since try_from consumed it
-            if let FrameOwnership::Owned = popped_frame.ownership
-                && let Ok(layout) = popped_frame.allocated.shape().layout.sized_layout()
-                && layout.size() > 0
-            {
-                trace!(
-                    "Deallocating conversion frame memory: size={}, align={}",
-                    layout.size(),
-                    layout.align()
-                );
-                unsafe {
-                    ::alloc::alloc::dealloc(popped_frame.data.as_mut_byte_ptr(), layout);
-                }
-            }
-
             return Ok(self);
         }
 
