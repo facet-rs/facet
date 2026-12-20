@@ -1,5 +1,5 @@
 use facet::Facet;
-use facet_reflect::Partial;
+use facet_reflect::{Partial, ReflectErrorKind};
 use facet_testhelpers::{IPanic, test};
 
 #[test]
@@ -27,6 +27,29 @@ fn build_with_invariants() -> Result<(), IPanic> {
     partial = partial.end()?;
     let result = partial.build();
     assert!(result.is_err());
+    Ok(())
+}
+
+#[test]
+fn build_with_const_generic_invariants() -> Result<(), IPanic> {
+    #[derive(Facet)]
+    #[facet(invariants = in_range)]
+    struct Bounded<const MAX: usize> {
+        value: usize,
+    }
+
+    fn in_range<const MAX: usize>(bounded: &Bounded<MAX>) -> bool {
+        bounded.value <= MAX
+    }
+
+    let valid = Partial::alloc::<Bounded<5>>()?.set_field("value", 5usize)?;
+    assert_eq!(valid.build()?.materialize::<Bounded<5>>()?.value, 5);
+
+    let invalid = Partial::alloc::<Bounded<4>>()?.set_field("value", 5usize)?;
+    assert!(matches!(
+        invalid.build(),
+        Err(ref err) if matches!(err.kind, ReflectErrorKind::UserInvariantFailed { .. })
+    ));
     Ok(())
 }
 
