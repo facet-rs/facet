@@ -1670,7 +1670,8 @@ pub(crate) fn process_struct(parsed: Struct) -> TokenStream {
 
     // Note: transparent_inherent_impl is generated later, after where_clauses is defined
 
-    // Extract container-level invariants and generate wrapper function
+    // A non-capturing closure can use the struct's generics and coerce to the
+    // vtable's function pointer. A nested fn cannot refer to outer generics.
     let invariants_wrapper: Option<TokenStream> = {
         let invariant_exprs: Vec<&TokenStream> = ps
             .container
@@ -1691,13 +1692,10 @@ pub(crate) fn process_struct(parsed: Struct) -> TokenStream {
             });
 
             Some(quote! {
-                {
-                    fn __invariants_wrapper(value: &#struct_type_for_vtable) -> 𝟋Result<(), 𝟋Str> {
-                        use #facet_crate::𝟋::*;
-                        #(#tests)*
-                        𝟋Result::Ok(())
-                    }
-                    __invariants_wrapper
+                |value: &Self| {
+                    use #facet_crate::𝟋::*;
+                    #(#tests)*
+                    𝟋Result::Ok(())
                 }
             })
         } else {
